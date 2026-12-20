@@ -3591,29 +3591,50 @@ export const listStalePendingQualificationCandidatesInternal = internalQuery({
       "in_progress",
       "converted",
     ] as const;
-    const pages = await Promise.all(
-      origins.flatMap((origin) =>
-        activeStatuses.map((status) =>
-          ctx.db
-            .query("prospects")
-            .withIndex(
-              "by_qualification_status_and_origin_and_status_and_updated_at",
-              (q) =>
-                q
+    const listRows = async (checked: boolean, count: number) => {
+      const pages = await Promise.all(
+        origins.flatMap((origin) =>
+          activeStatuses.map((status) =>
+            ctx.db
+              .query("prospects")
+              .withIndex("by_qualification_recovery_queue", (q) => {
+                const queue = q
                   .eq("qualificationStatus", "pending")
                   .eq("origin", origin)
-                  .eq("status", status)
-                  .lte("updatedAt", args.cutoff)
-            )
-            .order("asc")
-            .take(limit)
+                  .eq("status", status);
+                return checked
+                  ? queue
+                      .gte("qualificationRecoveryCheckedAt", 0)
+                      .lte("qualificationRecoveryCheckedAt", args.cutoff)
+                  : queue
+                      .eq("qualificationRecoveryCheckedAt", undefined)
+                      .lte("updatedAt", args.cutoff);
+              })
+              .order("asc")
+              // Skips recently edited prospects without spending a slot on them.
+              .filter((q) => q.lte(q.field("updatedAt"), args.cutoff))
+              .take(count)
+          )
         )
-      )
+      );
+      return pages
+        .flat()
+        .sort(
+          (left, right) =>
+            (left.qualificationRecoveryCheckedAt ?? left.updatedAt) -
+            (right.qualificationRecoveryCheckedAt ?? right.updatedAt)
+        )
+        .slice(0, count);
+    };
+
+    // Prospects recovery left alone before get a fifth of the batch plus any
+    // unused slots, so neither group can hold up the other.
+    const unchecked = await listRows(false, limit);
+    const checked = await listRows(
+      true,
+      Math.max(Math.floor(limit / 5), limit - unchecked.length)
     );
-    const rows = pages
-      .flat()
-      .sort((left, right) => left.updatedAt - right.updatedAt)
-      .slice(0, limit);
+    const rows = [...unchecked.slice(0, limit - checked.length), ...checked];
 
     return rows.map((prospect) => ({
       prospectId: prospect._id,
@@ -3660,6 +3681,7 @@ export const claimQualificationFailureRetryInternal = internalMutation({
             failure.workflowAttemptCount ?? 1
           ),
       },
+      qualificationRecoveryCheckedAt: undefined,
       updatedAt: args.now,
     });
     return true;
@@ -3700,8 +3722,10 @@ export const resetQualificationFailureForWorkspaceInternal = internalMutation({
       });
     let cleared = 0;
     for (const prospect of page.page) {
+      if (prospect.qualificationStatus !== "pending") {
+        continue;
+      }
       if (
-        prospect.qualificationStatus === "pending" &&
         prospect.qualificationLastFailure &&
         hasReachedQualificationRetryCap(
           prospect.qualificationLastFailure.workflowAttemptCount ?? 0
@@ -3709,9 +3733,14 @@ export const resetQualificationFailureForWorkspaceInternal = internalMutation({
       ) {
         await ctx.db.patch(prospect._id, {
           qualificationLastFailure: undefined,
+          qualificationRecoveryCheckedAt: undefined,
           updatedAt: getCurrentUTCTimestamp(),
         });
         cleared += 1;
+      } else if (prospect.qualificationRecoveryCheckedAt !== undefined) {
+        await ctx.db.patch(prospect._id, {
+          qualificationRecoveryCheckedAt: undefined,
+        });
       }
     }
     return {
@@ -3720,6 +3749,25 @@ export const resetQualificationFailureForWorkspaceInternal = internalMutation({
       hasMore: !page.isDone,
       continueCursor: page.continueCursor,
     };
+  },
+});
+
+/** Records that recovery left a prospect alone because its workflow still owns it. */
+export const markQualificationRecoveryCheckedInternal = internalMutation({
+  args: {
+    prospectId: v.id("prospects"),
+    expectedUpdatedAt: v.number(),
+    now: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const prospect = await ctx.db.get(args.prospectId);
+    if (prospect?.updatedAt === args.expectedUpdatedAt) {
+      await ctx.db.patch(args.prospectId, {
+        qualificationRecoveryCheckedAt: args.now,
+      });
+    }
+    return null;
   },
 });
 
@@ -3757,6 +3805,13 @@ export const claimPendingQualificationRecoveryInternal = internalMutation({
       };
     }
 
+    // Without this mark a prospect that cannot be claimed stays the oldest one
+    // and takes a slot in every batch.
+    const markChecked = () =>
+      ctx.db.patch(args.prospectId, {
+        qualificationRecoveryCheckedAt: args.now,
+      });
+
     // Capped prospects keep their failure state until a manual resume clears
     // the counter; the recovery cron must not resurrect them on its own.
     if (
@@ -3764,6 +3819,7 @@ export const claimPendingQualificationRecoveryInternal = internalMutation({
         prospect.qualificationLastFailure?.workflowAttemptCount ?? 0
       )
     ) {
+      await markChecked();
       return {
         claimed: false,
         scheduled: false,
@@ -3773,6 +3829,7 @@ export const claimPendingQualificationRecoveryInternal = internalMutation({
 
     const workspace = await ctx.db.get(prospect.workspaceId);
     if (!workspace || !isWorkspaceAutomationActive(workspace)) {
+      await markChecked();
       return {
         claimed: false,
         scheduled: false,
@@ -3807,6 +3864,7 @@ export const claimPendingQualificationRecoveryInternal = internalMutation({
       limitState.limitReached ||
       (await isParkedByBenchmarkMatchLimit(ctx, workspace, prospect._id))
     ) {
+      await markChecked();
       return {
         claimed: false,
         scheduled: false,
@@ -3819,6 +3877,7 @@ export const claimPendingQualificationRecoveryInternal = internalMutation({
       : undefined;
     const retryDue = retryAt === undefined || retryAt <= args.now;
     if (!retryDue && args.expectedWorkflowId === undefined) {
+      await markChecked();
       return {
         claimed: false,
         scheduled: false,
@@ -3828,6 +3887,7 @@ export const claimPendingQualificationRecoveryInternal = internalMutation({
 
     await ctx.db.patch(args.prospectId, {
       qualificationWorkflowId: undefined,
+      qualificationRecoveryCheckedAt: undefined,
       updatedAt: args.now,
     });
 
